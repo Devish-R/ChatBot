@@ -1,0 +1,35 @@
+# Secrets & environment files (never bake into image)
+.env
+.env.*
+backend/.env
+backend/.env.*
+frontend/.env
+frontend/.env.*
+
+# Git & documentation
+.git
+.gitignore
+README.md
+
+# Python virtualenvs, caches & tests
+**/.venv
+**/venv
+**/__pycache__
+**/*.pyc
+**/.pytest_cache
+backend/tests
+backend/pyproject.toml
+
+# Node & frontend build/test artifacts
+**/node_modules
+frontend/dist
+frontend/src/test
+
+# Misc
+*.log
+*.db
+*.sqlite
+*.sqlite3
+.DS_Store
+Thumbs.db
+

@@ -1,0 +1,396 @@
+import io
+import json
+from typing import Any
+import uuid
+
+from fastapi.testclient import TestClient
+from botocore.exceptions import ClientError
+import fitz
+import pytest
+from sqlalchemy import select
+from sqlalchemy.dialects import postgresql
+from sqlalchemy.orm import Session, sessionmaker
+
+from app.config import Settings
+from app.models import Conversation, Document, DocumentChunk
+from app.services.bedrock_service import generate_embedding, invoke_nova_chat
+from app.services.document_pipeline import process_document_pipeline
+from app.services.pdf_service import chunk_pages, extract_pages_from_pdf, validate_pdf_upload
+
+
+def make_sample_pdf(pages: list[str]) -> bytes:
+    """Create a valid in-memory PDF with PyMuPDF for isolated testing."""
+    doc = fitz.open()
+    for text in pages:
+        page = doc.new_page()
+        page.insert_text((72, 72), text)
+    pdf_bytes = doc.tobytes()
+    doc.close()
+    return pdf_bytes
+
+
+def register_and_login(
+    client: TestClient,
+    email: str,
+    full_name: str = "Test User",
+) -> tuple[str, str]:
+    client.post(
+        "/api/auth/register",
+        json={
+            "full_name": full_name,
+            "email": email,
+            "password": "StrongPassword1!",
+            "confirm_password": "StrongPassword1!",
+        },
+    )
+    res = client.post(
+        "/api/auth/login",
+        json={"email": email, "password": "StrongPassword1!"},
+    )
+    body = res.json()
+    return body["access_token"], body["user"]["id"]
+
+
+class FakeS3Client:
+    def __init__(self) -> None:
+        self.objects: dict[tuple[str, str], bytes] = {}
+
+    def put_object(self, Bucket: str, Key: str, Body: bytes, **_: Any) -> None:
+        self.objects[(Bucket, Key)] = Body
+
+    def delete_object(self, Bucket: str, Key: str) -> None:
+        self.objects.pop((Bucket, Key), None)
+
+
+class FakeBedrockClient:
+    def __init__(self, answer_text: str = "Refunds are processed within 14 business days [Test.pdf, Page 1].") -> None:
+        self.answer_text = answer_text
+        self.converse_calls: list[dict[str, Any]] = []
+        self.embed_calls: list[str] = []
+
+    def invoke_model(self, modelId: str, body: str, **_: Any) -> dict[str, Any]:
+        payload = json.loads(body)
+        text = payload["inputText"]
+        self.embed_calls.append(text)
+        # Deterministic 1024-dim unit vector seeded by keyword presence
+        vec = [0.0] * 1024
+        if "refund" in text.lower() or "policy" in text.lower():
+            vec[0] = 1.0
+        else:
+            vec[1] = 1.0
+        return {"body": io.BytesIO(json.dumps({"embedding": vec}).encode("utf-8"))}
+
+    def converse(self, modelId: str, system: Any, messages: Any, **_: Any) -> dict[str, Any]:
+        self.converse_calls.append({"modelId": modelId, "system": system, "messages": messages})
+        return {"output": {"message": {"content": [{"text": self.answer_text}]}}}
+
+
+def test_pdf_validation_extraction_and_chunking() -> None:
+    with pytest.raises(Exception):
+        validate_pdf_upload("notes.txt", "text/plain", b"hello", 1024 * 1024)
+
+    with pytest.raises(Exception):
+        validate_pdf_upload("fake.pdf", "application/pdf", b"not-a-pdf", 1024 * 1024)
+
+    pdf_bytes = make_sample_pdf(["Page one refund policy details.", "Page two warranty terms."])
+    page_count = validate_pdf_upload("policy.pdf", "application/pdf", pdf_bytes, 1024 * 1024)
+    assert page_count == 2
+
+    pages = extract_pages_from_pdf(pdf_bytes)
+    assert len(pages) == 2
+    assert pages[0][0] == 1
+    assert "refund policy" in pages[0][1]
+
+    chunks = chunk_pages(pages, chunk_size=20, overlap=5)
+    assert len(chunks) >= 2
+    assert chunks[0].page_number == 1
+
+
+def test_mocked_titan_embedding_and_nova_invocation(test_settings: Settings) -> None:
+    fake_bedrock = FakeBedrockClient(answer_text="Verified Nova answer.")
+    emb = generate_embedding("refund policy", test_settings, bedrock_client=fake_bedrock)
+    assert len(emb) == 1024
+    assert emb[0] == 1.0
+
+    reply = invoke_nova_chat(
+        selected_model="nova-pro",
+        system_prompt="System instruction",
+        user_prompt="Question",
+        settings=test_settings,
+        bedrock_client=fake_bedrock,
+    )
+    assert reply == "Verified Nova answer."
+    assert fake_bedrock.converse_calls[0]["modelId"] == test_settings.BEDROCK_NOVA_PRO_MODEL_ID
+
+
+def test_document_pipeline_states_and_no_duplicate_indexing(
+    db_session: Session,
+    test_settings: Settings,
+) -> None:
+    user_id = uuid.uuid4()
+    doc_id = uuid.uuid4()
+    from app.models import User
+
+    db_session.add(
+        User(
+            id=user_id,
+            full_name="Pipeline User",
+            email="pipe@company.com",
+            password_hash="hashed",
+        )
+    )
+    db_session.add(
+        Document(
+            id=doc_id,
+            user_id=user_id,
+            filename="guide.pdf",
+            s3_key=f"users/{user_id}/documents/{doc_id}/guide.pdf",
+            status="uploaded",
+            file_size=500,
+            page_count=1,
+        )
+    )
+    db_session.commit()
+
+    session_factory = sessionmaker(autocommit=False, autoflush=False, bind=db_session.get_bind())
+    pdf_bytes = make_sample_pdf(["Refund policy: 14 days full refund."])
+    fake_bedrock = FakeBedrockClient()
+
+    process_document_pipeline(
+        document_id=doc_id,
+        user_id=user_id,
+        pdf_bytes=pdf_bytes,
+        session_factory=session_factory,
+        settings=test_settings,
+        bedrock_client=fake_bedrock,
+    )
+
+    # Run a second time to verify no duplicate chunk indexing
+    process_document_pipeline(
+        document_id=doc_id,
+        user_id=user_id,
+        pdf_bytes=pdf_bytes,
+        session_factory=session_factory,
+        settings=test_settings,
+        bedrock_client=fake_bedrock,
+    )
+
+    doc = db_session.scalar(select(Document).where(Document.id == doc_id))
+    assert doc is not None
+    assert doc.status == "completed"
+    chunks = db_session.scalars(select(DocumentChunk).where(DocumentChunk.document_id == doc_id)).all()
+    assert len(chunks) == 1
+
+    # Invalid PDF bytes should mark status='failed'
+    bad_doc_id = uuid.uuid4()
+    db_session.add(
+        Document(
+            id=bad_doc_id,
+            user_id=user_id,
+            filename="corrupt.pdf",
+            s3_key=f"users/{user_id}/documents/{bad_doc_id}/corrupt.pdf",
+            status="uploaded",
+            file_size=10,
+            page_count=1,
+        )
+    )
+    db_session.commit()
+    process_document_pipeline(
+        document_id=bad_doc_id,
+        user_id=user_id,
+        pdf_bytes=b"bad",
+        session_factory=session_factory,
+        settings=test_settings,
+        bedrock_client=fake_bedrock,
+    )
+    bad_doc = db_session.scalar(select(Document).where(Document.id == bad_doc_id))
+    assert bad_doc is not None
+    assert bad_doc.status == "failed"
+    assert bad_doc.error_message
+
+
+def test_rag_ownership_isolation_model_persistence_and_citations(
+    client: TestClient,
+    db_session: Session,
+    test_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_s3 = FakeS3Client()
+    fake_bedrock = FakeBedrockClient()
+
+    monkeypatch.setattr("app.routes.documents.get_s3_client", lambda _: fake_s3)
+    monkeypatch.setattr(
+        "app.routes.documents.get_session_factory",
+        lambda: sessionmaker(autocommit=False, autoflush=False, bind=db_session.get_bind()),
+    )
+    monkeypatch.setattr(
+        "app.services.document_pipeline.generate_embedding",
+        lambda text, settings, bedrock_client=None: generate_embedding(
+            text, settings, bedrock_client=fake_bedrock
+        ),
+    )
+    monkeypatch.setattr(
+        "app.services.rag_service.generate_embedding",
+        lambda text, settings, bedrock_client=None: generate_embedding(
+            text, settings, bedrock_client=fake_bedrock
+        ),
+    )
+    monkeypatch.setattr(
+        "app.services.rag_service.invoke_nova_chat",
+        lambda **kwargs: invoke_nova_chat(**{**kwargs, "bedrock_client": fake_bedrock}),
+    )
+
+    # Unauthenticated requests rejected
+    assert client.get("/api/documents").status_code == 401
+    assert client.get("/api/conversations").status_code == 401
+
+    token_a, user_a_id = register_and_login(client, "alice@company.com", "Alice")
+    token_b, _ = register_and_login(client, "bob@company.com", "Bob")
+
+    # Alice uploads a PDF
+    pdf_bytes = make_sample_pdf(["Our refund policy allows returns within 14 days."])
+    upload_res = client.post(
+        "/api/documents/upload",
+        headers={"Authorization": f"Bearer {token_a}"},
+        files=[("files", ("refund_policy.pdf", pdf_bytes, "application/pdf"))],
+    )
+    assert upload_res.status_code == 201
+    doc_id = upload_res.json()["documents"][0]["id"]
+    assert len(fake_s3.objects) == 1
+
+    # Bob cannot see or delete Alice's document
+    bob_docs = client.get("/api/documents", headers={"Authorization": f"Bearer {token_b}"})
+    assert bob_docs.json()["documents"] == []
+    assert (
+        client.delete(
+            f"/api/documents/{doc_id}",
+            headers={"Authorization": f"Bearer {token_b}"},
+        ).status_code
+        == 404
+    )
+
+    # Alice creates a conversation pinned to nova-lite
+    conv_res = client.post(
+        "/api/conversations",
+        headers={"Authorization": f"Bearer {token_a}"},
+        json={"selected_model": "nova-lite"},
+    )
+    assert conv_res.status_code == 201
+    conv_id = conv_res.json()["id"]
+    assert conv_res.json()["selected_model"] == "nova-lite"
+
+    # Bob cannot access Alice's conversation
+    assert (
+        client.get(
+            f"/api/conversations/{conv_id}",
+            headers={"Authorization": f"Bearer {token_b}"},
+        ).status_code
+        == 404
+    )
+
+    # Alice asks a matching question -> grounded answer + source citation
+    ask_res = client.post(
+        f"/api/conversations/{conv_id}/messages",
+        headers={"Authorization": f"Bearer {token_a}"},
+        json={"question": "What is the refund policy?"},
+    )
+    assert ask_res.status_code == 201
+    assistant_msg = ask_res.json()["assistant_message"]
+    assert "14 business days" in assistant_msg["content"]
+    assert assistant_msg["sources"][0]["filename"] == "refund_policy.pdf"
+    assert assistant_msg["sources"][0]["page_number"] == 1
+    assert fake_bedrock.converse_calls[-1]["modelId"] == test_settings.BEDROCK_NOVA_LITE_MODEL_ID
+
+    # Unrelated question below relevance threshold -> strict not-found response without Nova call
+    prior_calls = len(fake_bedrock.converse_calls)
+    miss_res = client.post(
+        f"/api/conversations/{conv_id}/messages",
+        headers={"Authorization": f"Bearer {token_a}"},
+        json={"question": "Who won the 1998 World Cup?"},
+    )
+    assert miss_res.status_code == 201
+    miss_msg = miss_res.json()["assistant_message"]
+    assert miss_msg["content"] == "The requested information was not found in your uploaded documents."
+    assert miss_msg["sources"] == []
+    assert len(fake_bedrock.converse_calls) == prior_calls
+
+    # Alice deletes her document -> removed from S3 and DB
+    del_res = client.delete(
+        f"/api/documents/{doc_id}",
+        headers={"Authorization": f"Bearer {token_a}"},
+    )
+    assert del_res.status_code == 200
+    assert len(fake_s3.objects) == 0
+    assert db_session.scalar(select(Conversation).where(Conversation.user_id == uuid.UUID(user_a_id))) is not None
+
+
+def test_pgvector_cosine_distance_query_compiles() -> None:
+    """Regression test: DocumentChunk.embedding must support pgvector .cosine_distance()."""
+    query_vec = [0.0] * 1024
+    distance_expr = DocumentChunk.embedding.cosine_distance(query_vec)
+    stmt = (
+        select(
+            DocumentChunk.document_id,
+            Document.filename,
+            DocumentChunk.page_number,
+            DocumentChunk.content,
+            (1.0 - distance_expr).label("similarity"),
+        )
+        .join(Document, DocumentChunk.document_id == Document.id)
+        .where(
+            DocumentChunk.user_id == uuid.uuid4(),
+            Document.status == "completed",
+        )
+        .order_by(distance_expr.asc())
+        .limit(6)
+    )
+    compiled_sql = str(stmt.compile(dialect=postgresql.dialect()))
+    assert "<=>" in compiled_sql
+    assert "document_chunks.user_id" in compiled_sql
+    assert "documents.status" in compiled_sql
+
+
+def test_embedding_retry_with_mocked_throttling(test_settings: Settings) -> None:
+    """Verify exponential backoff + jitter retries ThrottlingException (HTTP 429)."""
+    from fastapi import HTTPException
+
+    class ThrottlingBedrockClient:
+        def __init__(self, fail_times: int) -> None:
+            self.fail_times = fail_times
+            self.calls = 0
+
+        def invoke_model(self, **_: Any) -> dict[str, Any]:
+            self.calls += 1
+            if self.calls <= self.fail_times:
+                raise ClientError(
+                    {
+                        "Error": {"Code": "ThrottlingException", "Message": "Too many requests"},
+                        "ResponseMetadata": {"HTTPStatusCode": 429},
+                    },
+                    "InvokeModel",
+                )
+            vec = [0.1] * 1024
+            return {"body": io.BytesIO(json.dumps({"embedding": vec}).encode("utf-8"))}
+
+    sleep_delays: list[float] = []
+    flaky_client = ThrottlingBedrockClient(fail_times=2)
+    embedding = generate_embedding(
+        "Java interfaces",
+        test_settings,
+        bedrock_client=flaky_client,
+        sleep_fn=sleep_delays.append,
+    )
+    assert len(embedding) == 1024
+    assert flaky_client.calls == 3
+    assert len(sleep_delays) == 2
+
+    always_throttled = ThrottlingBedrockClient(fail_times=10)
+    with pytest.raises(HTTPException) as exc_info:
+        generate_embedding(
+            "Java interfaces",
+            test_settings,
+            bedrock_client=always_throttled,
+            sleep_fn=lambda _: None,
+        )
+    assert exc_info.value.status_code == 429
+
