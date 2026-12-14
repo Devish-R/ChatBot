@@ -17,6 +17,7 @@ from app.services.pdf_service import validate_pdf_upload
 from app.services.s3_service import build_s3_key, delete_pdf_from_s3, sanitize_filename, upload_pdf_to_s3
 
 router = APIRouter(prefix="/api/documents", tags=["Documents"])
+MAX_FILES_PER_UPLOAD = 10
 
 
 @router.post(
@@ -36,6 +37,12 @@ async def upload_documents(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Select at least one PDF file to upload.",
+        )
+
+    if len(files) > MAX_FILES_PER_UPLOAD:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"You can upload a maximum of {MAX_FILES_PER_UPLOAD} PDF files per request.",
         )
 
     s3_client = get_s3_client(settings)
