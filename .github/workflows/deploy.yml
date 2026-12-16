@@ -1,0 +1,89 @@
+name: Deploy to EC2
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-production-ec2
+  cancel-in-progress: false
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  deploy:
+    name: Build and Deploy on EC2 via SSM
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Configure AWS credentials via GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Trigger EC2 deployment via AWS SSM
+        id: ssm
+        env:
+          EC2_INSTANCE_ID: ${{ vars.EC2_INSTANCE_ID }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          PARAMS_JSON=$(jq -nc --arg sha "$COMMIT_SHA" '{
+            commands: [
+              "set -euo pipefail",
+              "REPO_DIR=/home/ec2-user/Chatbot",
+              "runuser -u ec2-user -- git -C \"$REPO_DIR\" ls-remote --exit-code origin refs/heads/main >/dev/null",
+              "runuser -u ec2-user -- git -C \"$REPO_DIR\" fetch origin main",
+              ("runuser -u ec2-user -- git -C \"$REPO_DIR\" checkout --detach " + $sha),
+              ("bash \"$REPO_DIR/docker/deploy.sh\" " + $sha)
+            ]
+          }')
+
+          COMMAND_ID=$(aws ssm send-command \
+            --instance-ids "$EC2_INSTANCE_ID" \
+            --document-name "AWS-RunShellScript" \
+            --comment "Deploy DocuMind AI ($COMMIT_SHA)" \
+            --timeout-seconds 900 \
+            --parameters "$PARAMS_JSON" \
+            --query "Command.CommandId" \
+            --output text)
+
+          echo "SSM Command ID: $COMMAND_ID"
+
+          # Poll strictly using ssm:GetCommandInvocation (no ssm:ListCommandInvocations)
+          STATUS="Pending"
+          for attempt in $(seq 1 90); do
+            sleep 10
+            INVOCATION=$(aws ssm get-command-invocation \
+              --command-id "$COMMAND_ID" \
+              --instance-id "$EC2_INSTANCE_ID" \
+              --output json 2>/dev/null || true)
+
+            if [[ -z "$INVOCATION" ]]; then
+              echo "Waiting for SSM invocation record (attempt $attempt)..."
+              continue
+            fi
+
+            STATUS=$(echo "$INVOCATION" | jq -r '.Status // "Pending"')
+            echo "Attempt $attempt - SSM Status: $STATUS"
+
+            if [[ "$STATUS" == "Success" || "$STATUS" == "Failed" || "$STATUS" == "Cancelled" || "$STATUS" == "TimedOut" ]]; then
+              echo "=== SSM Standard Output ==="
+              echo "$INVOCATION" | jq -r '.StandardOutputContent // ""'
+              echo "=== SSM Standard Error ==="
+              echo "$INVOCATION" | jq -r '.StandardErrorContent // ""'
+              break
+            fi
+          done
+
+          if [[ "$STATUS" != "Success" ]]; then
+            echo "::error::EC2 deployment failed with SSM status: $STATUS"
+            exit 1
+          fi
+
